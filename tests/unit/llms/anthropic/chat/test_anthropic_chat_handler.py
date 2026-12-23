@@ -1016,6 +1016,226 @@ def test_streaming_relays_a_chunk_for_each_empty_thinking_delta_sent_while_the_m
     assert relayed == [("", ""), ("", ""), ("", ""), ("Summary.", ""), (None, "42")]
 
 
+def _thinking_progress_stream_events(
+    *thinking_deltas: Mapping[str, object],
+) -> tuple[dict[str, object], ...]:
+    return (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_progress",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        *({"type": "content_block_delta", "index": 0, "delta": delta} for delta in thinking_deltas),
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "42"}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    )
+
+
+def _completion_stream_chunks_for_anthropic_events(events: tuple[dict[str, object], ...]) -> list[object]:
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode(),
+        )
+    )
+    return list(
+        litellm.completion(
+            model="anthropic/claude-opus-5-6",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            api_key="anthropic-test-key",
+        )
+    )
+
+
+def _estimated_thinking_tokens(chunk: object) -> object:
+    fields: Final = getattr(getattr(chunk, "choices")[0].delta, "provider_specific_fields", None) or {}
+    return fields.get("estimated_thinking_tokens")
+
+
+@respx.mock
+def test_streaming_empty_thinking_delta_with_estimated_tokens_emits_progress():
+    chunks: Final = _completion_stream_chunks_for_anthropic_events(
+        _thinking_progress_stream_events(
+            {"type": "thinking_delta", "thinking": "", "estimated_tokens": 150},
+            {"type": "thinking_delta", "thinking": "", "estimated_tokens": 2300},
+            {"type": "thinking_delta", "thinking": "Summary."},
+        )
+    )
+    progress: Final = [
+        (
+            getattr(chunk.choices[0].delta, "reasoning_content", None),
+            chunk.choices[0].delta.content,
+            _estimated_thinking_tokens(chunk),
+        )
+        for chunk in chunks
+        if chunk.choices[0].finish_reason is None
+    ]
+    assert progress == [
+        ("", "", 150),
+        ("", "", 2300),
+        ("Summary.", "", None),
+        (None, "42", None),
+    ]
+
+
+@respx.mock
+@pytest.mark.parametrize("estimated_tokens", [None, "absent"], ids=["null estimated_tokens", "no estimated_tokens key"])
+def test_streaming_empty_thinking_delta_without_estimated_tokens_emits_no_progress(
+    estimated_tokens: int | None | str,
+):
+    delta: Final[dict[str, object]] = {"type": "thinking_delta", "thinking": ""}
+    if estimated_tokens != "absent":
+        delta["estimated_tokens"] = estimated_tokens
+    chunks: Final = _completion_stream_chunks_for_anthropic_events(_thinking_progress_stream_events(delta))
+    before_summary: Final = [
+        chunk
+        for chunk in chunks
+        if chunk.choices[0].finish_reason is None
+        and getattr(chunk.choices[0].delta, "reasoning_content", None) == ""
+        and not chunk.choices[0].delta.content
+    ]
+    assert before_summary
+    assert all(_estimated_thinking_tokens(chunk) is None for chunk in before_summary)
+    assert all(
+        (getattr(chunk.choices[0].delta, "provider_specific_fields", None) or {}).get("estimated_thinking_tokens")
+        is None
+        for chunk in chunks
+    )
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("thinking_text", "estimated_tokens", "expected_estimate"),
+    [
+        ("Step 1.", 90, 90),
+        ("Step 1.", None, None),
+        ("Step 1.", "absent", None),
+    ],
+    ids=["non-empty with estimate", "non-empty with null estimate", "non-empty without estimate"],
+)
+def test_streaming_non_empty_thinking_delta_keeps_working_with_or_without_estimated_tokens(
+    thinking_text: str, estimated_tokens: int | None | str, expected_estimate: int | None
+):
+    delta: Final[dict[str, object]] = {"type": "thinking_delta", "thinking": thinking_text}
+    if estimated_tokens != "absent":
+        delta["estimated_tokens"] = estimated_tokens
+    chunks: Final = _completion_stream_chunks_for_anthropic_events(_thinking_progress_stream_events(delta))
+    thinking_chunks: Final = [
+        chunk
+        for chunk in chunks
+        if chunk.choices[0].finish_reason is None
+        and getattr(chunk.choices[0].delta, "reasoning_content", None) == thinking_text
+    ]
+    assert len(thinking_chunks) == 1
+    assert _estimated_thinking_tokens(thinking_chunks[0]) == expected_estimate
+    assert any(chunk.choices[0].delta.content == "42" for chunk in chunks)
+
+
+def test_stream_chunk_builder_keeps_content_when_thinking_progress_chunks_are_present():
+    from litellm import stream_chunk_builder
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    chunks: Final = [
+        ModelResponseStream(
+            id="chatcmpl-progress",
+            created=1,
+            model="claude-opus-5-6",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(
+                        role="assistant",
+                        content="",
+                        reasoning_content="",
+                        provider_specific_fields={"estimated_thinking_tokens": 150},
+                    ),
+                )
+            ],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-progress",
+            created=1,
+            model="claude-opus-5-6",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(
+                        content="",
+                        reasoning_content="",
+                        provider_specific_fields={"estimated_thinking_tokens": 2300},
+                    ),
+                )
+            ],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-progress",
+            created=1,
+            model="claude-opus-5-6",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(
+                        content="",
+                        reasoning_content="Summary.",
+                        thinking_blocks=[{"type": "thinking", "thinking": "Summary."}],
+                        provider_specific_fields={
+                            "thinking_blocks": [{"type": "thinking", "thinking": "Summary."}],
+                        },
+                    ),
+                )
+            ],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-progress",
+            created=1,
+            model="claude-opus-5-6",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(content="42"),
+                )
+            ],
+        ),
+        ModelResponseStream(
+            id="chatcmpl-progress",
+            created=1,
+            model="claude-opus-5-6",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(finish_reason="stop", index=0, delta=Delta())],
+        ),
+    ]
+
+    assembled: Final = stream_chunk_builder(chunks)
+    assert assembled is not None
+    message: Final = assembled.choices[0].message
+    assert message.content == "42"
+    assert message.reasoning_content == "Summary."
+    provider_fields: Final = message.provider_specific_fields or {}
+    assert provider_fields.get("estimated_thinking_tokens") == 2300
+    assert provider_fields.get("thinking_blocks") == [{"type": "thinking", "thinking": "Summary."}]
+
+
 def test_streaming_unsigned_thinking_deltas_keep_reasoning_content():
     model_response_iterator = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
     chunks = [
